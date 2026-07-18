@@ -6,10 +6,12 @@ needs zero changes - only NEXT_PUBLIC_API_URL needs to point here instead.
 """
 from __future__ import annotations
 
+import datetime as dt
 import logging
 
-from fastapi import APIRouter, Request, status
+from fastapi import APIRouter, BackgroundTasks, Request, status
 from fastapi.responses import JSONResponse
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import Depends
 
@@ -21,6 +23,11 @@ from app.schemas import ContactSubmitIn
 logger = logging.getLogger("contact")
 
 router = APIRouter(prefix="/api/contact", tags=["contact"])
+
+# DB-backed (not in-memory) for the same reason login lockout is DB-backed -
+# Vercel's serverless functions share no process memory between invocations.
+RATE_LIMIT_MAX_SUBMISSIONS = 5
+RATE_LIMIT_WINDOW_MINUTES = 10
 
 
 def _client_ip(request: Request) -> str | None:
@@ -39,27 +46,60 @@ def _default_subject(message: str) -> str:
     return trimmed[:77] + "..."
 
 
+async def _send_autoresponder_background(email: str, name: str) -> None:
+    """Runs after the HTTP response has already been sent (see BackgroundTasks
+    below) - a slow or hanging SMTP call must never make the visitor's
+    browser wait, which was the previous bug (contact form felt slow, and
+    could outright fail if Gmail SMTP was slow enough to hit Vercel's
+    function timeout)."""
+    try:
+        await send_contact_autoresponder(email, name)
+    except Exception:
+        logger.exception("Failed to send contact autoresponder to %s", email)
+
+
 @router.post("/submit/", status_code=status.HTTP_201_CREATED)
-async def submit_contact_form(payload: ContactSubmitIn, request: Request, db: AsyncSession = Depends(get_db)):
+async def submit_contact_form(
+    payload: ContactSubmitIn,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
+    client_ip = _client_ip(request)
+
+    if client_ip:
+        window_start = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=RATE_LIMIT_WINDOW_MINUTES)
+        recent_count = await db.scalar(
+            select(func.count())
+            .select_from(ContactMessage)
+            .where(ContactMessage.ip_address == client_ip, ContactMessage.created_at >= window_start)
+        )
+        if (recent_count or 0) >= RATE_LIMIT_MAX_SUBMISSIONS:
+            return JSONResponse(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                content={
+                    "success": False,
+                    "errors": {"non_field_errors": ["Too many submissions - please try again later."]},
+                },
+            )
+
     contact_message = ContactMessage(
-        name=payload.name.strip(),
+        name=payload.name,
         email=str(payload.email).lower().strip(),
         subject=_default_subject(payload.message),
-        message=payload.message.strip(),
+        message=payload.message,
         category="general-inquiry",
         source="Contact Form - benyeogorosenwe.com",
-        ip_address=_client_ip(request),
+        ip_address=client_ip,
         user_agent=request.headers.get("user-agent"),
     )
     db.add(contact_message)
     await db.commit()
 
-    # A failed/unconfigured autoresponder must never fail the form submission
-    # itself - the message is already saved at this point regardless.
-    try:
-        await send_contact_autoresponder(contact_message.email, contact_message.name)
-    except Exception:
-        logger.exception("Failed to send contact autoresponder to %s", contact_message.email)
+    # Scheduled to run after the response below is sent - the visitor never
+    # waits on the SMTP round-trip. A failed/unconfigured autoresponder still
+    # never affects the form submission itself, which already succeeded.
+    background_tasks.add_task(_send_autoresponder_background, contact_message.email, contact_message.name)
 
     return JSONResponse(
         status_code=status.HTTP_201_CREATED,

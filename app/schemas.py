@@ -28,6 +28,25 @@ def validate_password_strength(password: str) -> str:
     return password
 
 
+_HTML_TAG_RE = re.compile(r"<[^>]*>")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def sanitize_text(value: str) -> str:
+    """Strips HTML tags and non-printable control characters from public,
+    untrusted input (the contact form). Defense in depth: the ORM already
+    prevents SQL injection and React already escapes text on render, but
+    this keeps stored data clean and closes off any future rendering
+    surface (e.g. plain-text emails, HTML tools, etc.) that wouldn't
+    auto-escape. Runs BEFORE length validation so someone can't pad out a
+    message with tags alone to fake a non-empty submission."""
+    if not isinstance(value, str):
+        return value
+    value = _CONTROL_CHARS_RE.sub("", value)
+    value = _HTML_TAG_RE.sub("", value)
+    return value.strip()
+
+
 # ---------------------------------------------------------------- Auth ----
 class LoginIn(BaseModel):
     email: EmailStr
@@ -77,6 +96,11 @@ class ContactSubmitIn(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     email: EmailStr
     message: str = Field(min_length=1, max_length=10_000)
+
+    @field_validator("name", "message", mode="before")
+    @classmethod
+    def _sanitize(cls, value: str) -> str:
+        return sanitize_text(value)
 
 
 # ------------------------------------------------------------ Messages ----
