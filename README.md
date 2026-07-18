@@ -59,11 +59,22 @@ public (it's the public contact form).
 
 ## Email sending
 
-Not wired up yet (deferred). `app/email_service.py::send_email()` currently
-just logs what it would send. Every reply/draft/autoresponder path already
-calls through that one function, so adding a real provider (Resend, Gmail
-SMTP, etc.) later is a single-file change - see the TODO(email) comments in
-that file.
+Wired up via Gmail SMTP (`app/email_service.py`), sending as
+`SMTP_USERNAME` for both the contact-form autoresponder and manual admin
+replies - both paths call the same `send_email()` function. If
+`SMTP_USERNAME`/`SMTP_PASSWORD` aren't set, it logs instead of sending
+(nothing else breaks).
+
+To enable it:
+1. Turn on 2-Step Verification on the sending Google account (required for
+   App Passwords): https://myaccount.google.com/security
+2. Generate an App Password: https://myaccount.google.com/apppasswords
+   (choose "Mail" / a custom name like "portfolio backend"). Copy the
+   16-character password it gives you.
+3. Set `SMTP_USERNAME` (the Gmail address) and `SMTP_PASSWORD` (the App
+   Password, not your normal Google password) in `.env` locally and in
+   Vercel's Project Settings > Environment Variables for production, then
+   redeploy.
 
 ## API surface
 

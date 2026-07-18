@@ -1,38 +1,35 @@
 """
-Email delivery - currently a STUB. No email provider has been chosen yet, so
-this logs what *would* be sent instead of actually sending it. Every caller
-in this codebase (contact-form autoresponder, admin replies) goes through
-this one function, so wiring up a real provider later is a one-file change.
+Email delivery via Gmail SMTP, sending as benyeogorosenwe@gmail.com for both
+the contact-form autoresponder and manual admin replies (both call
+send_email() below - there's only one send path in the whole app).
 
-TODO(email): once you pick a provider, replace the body of send_email()
-below. Two common options:
+Requires SMTP_USERNAME / SMTP_PASSWORD to be set (see app/config.py and
+README.md for how to generate a Gmail App Password). If they're not set,
+send_email() logs instead of sending and returns False, so the rest of the
+app (saving the message/reply to the DB) still works even before email is
+configured.
 
-  1. Resend (recommended - simple API, good serverless/Vercel fit):
-       pip install resend
-       import resend
-       resend.api_key = settings.resend_api_key
-       resend.Emails.send({
-           "from": "Andrew Benyeogor <hello@benyeogorosenwe.com>",
-           "to": [to], "cc": cc, "bcc": bcc,
-           "subject": subject, "text": body,
-           "attachments": [{"filename": a.filename, "content": a.data} for a in attachments],
-       })
-
-  2. Gmail SMTP (App Password required, 2FA must be on for the account):
-       import smtplib
-       from email.mime.multipart import MIMEMultipart
-       ... build a MIMEMultipart message, attach files via MIMEApplication,
-       then smtplib.SMTP_SSL("smtp.gmail.com", 465).login(...).send_message(...)
-
-Either way, add the relevant secret(s) to app/config.py + .env(.example) -
-never hardcode credentials here.
+smtplib is blocking I/O, so the actual send happens in a worker thread via
+asyncio.to_thread() to avoid stalling the event loop.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import smtplib
 from dataclasses import dataclass
+from email.mime.application import MIMEApplication
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from email.utils import formataddr
+
+from app.config import get_settings
 
 logger = logging.getLogger("email_service")
+settings = get_settings()
+
+SMTP_HOST = "smtp.gmail.com"
+SMTP_PORT = 465  # SSL
 
 
 @dataclass
@@ -40,6 +37,40 @@ class EmailAttachment:
     filename: str
     content_type: str
     data: bytes
+
+
+def _split_recipients(value: str | None) -> list[str]:
+    if not value:
+        return []
+    return [addr.strip() for addr in value.split(",") if addr.strip()]
+
+
+def _send_sync(
+    to: list[str],
+    cc: list[str],
+    bcc: list[str],
+    subject: str,
+    body: str,
+    attachments: list[EmailAttachment],
+) -> None:
+    message = MIMEMultipart()
+    message["From"] = formataddr((settings.smtp_from_name, settings.smtp_username))
+    message["To"] = ", ".join(to)
+    if cc:
+        message["Cc"] = ", ".join(cc)
+    message["Subject"] = subject
+    message.attach(MIMEText(body, "plain"))
+
+    for attachment in attachments:
+        part = MIMEApplication(attachment.data, Name=attachment.filename)
+        part["Content-Disposition"] = f'attachment; filename="{attachment.filename}"'
+        message.attach(part)
+
+    all_recipients = [*to, *cc, *bcc]
+
+    with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT) as server:
+        server.login(settings.smtp_username, settings.smtp_password)
+        server.sendmail(settings.smtp_username, all_recipients, message.as_string())
 
 
 async def send_email(
@@ -50,25 +81,32 @@ async def send_email(
     bcc: str | None = None,
     attachments: list[EmailAttachment] | None = None,
 ) -> bool:
-    """Returns True if the email was "sent" (currently: successfully logged).
-    Callers should not assume delivery actually happened until a real
-    provider is wired up - see the module docstring."""
-    attachment_names = [a.filename for a in (attachments or [])]
-    logger.info(
-        "EMAIL STUB - would send: to=%s cc=%s bcc=%s subject=%r attachments=%s",
-        to,
-        cc,
-        bcc,
-        subject,
-        attachment_names,
-    )
-    return True
+    to_list = _split_recipients(to)
+    cc_list = _split_recipients(cc)
+    bcc_list = _split_recipients(bcc)
+
+    if not settings.email_configured:
+        logger.warning(
+            "SMTP not configured - logging instead of sending: to=%s cc=%s bcc=%s subject=%r",
+            to_list,
+            cc_list,
+            bcc_list,
+            subject,
+        )
+        return False
+
+    try:
+        await asyncio.to_thread(_send_sync, to_list, cc_list, bcc_list, subject, body, attachments or [])
+        return True
+    except Exception:
+        logger.exception("Failed to send email to %s", to_list)
+        return False
 
 
 async def send_contact_autoresponder(to: str, name: str) -> bool:
-    """Not currently called anywhere (auto-reply on contact submit was
-    explicitly deferred) - wired up and ready for when you want it. Call this
-    from routers/contact.py's submit handler once you're ready to enable it."""
+    """Called right after a contact-form submission is saved. Failure here
+    must never break the form submission itself - see routers/contact.py,
+    which wraps this in a try/except."""
     return await send_email(
         to=to,
         subject="Thanks for reaching out",

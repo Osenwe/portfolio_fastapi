@@ -6,18 +6,19 @@ needs zero changes - only NEXT_PUBLIC_API_URL needs to point here instead.
 """
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Request, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import Depends
 
 from app.database import get_db
+from app.email_service import send_contact_autoresponder
 from app.models import ContactMessage
 from app.schemas import ContactSubmitIn
 
-# TODO(email): once an email provider is configured, uncomment to send the
-# visitor an acknowledgement email (explicitly deferred for now):
-# from app.email_service import send_contact_autoresponder
+logger = logging.getLogger("contact")
 
 router = APIRouter(prefix="/api/contact", tags=["contact"])
 
@@ -53,7 +54,12 @@ async def submit_contact_form(payload: ContactSubmitIn, request: Request, db: As
     db.add(contact_message)
     await db.commit()
 
-    # TODO(email): send_contact_autoresponder(contact_message.email, contact_message.name)
+    # A failed/unconfigured autoresponder must never fail the form submission
+    # itself - the message is already saved at this point regardless.
+    try:
+        await send_contact_autoresponder(contact_message.email, contact_message.name)
+    except Exception:
+        logger.exception("Failed to send contact autoresponder to %s", contact_message.email)
 
     return JSONResponse(
         status_code=status.HTTP_201_CREATED,

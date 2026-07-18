@@ -43,6 +43,20 @@ class Settings(BaseSettings):
     # --- Attachments -------------------------------------------------------
     max_attachment_total_mb: int = 10
 
+    # --- Email (Gmail SMTP) -------------------------------------------------
+    # Sends as benyeogorosenwe@gmail.com for both the contact-form
+    # autoresponder and manual admin replies. Requires a Gmail *App Password*
+    # (not the account's normal login password) - see README for how to
+    # generate one. Left optional so the app still boots (with email_service
+    # falling back to logging) if these aren't set yet.
+    smtp_username: str | None = None
+    smtp_password: str | None = None
+    smtp_from_name: str = "Andrew Benyeogor"
+
+    @property
+    def email_configured(self) -> bool:
+        return bool(self.smtp_username and self.smtp_password)
+
     # --- One-time admin seed (scripts/seed_admin.py only - never used at
     # request time, so a leftover value here after seeding is harmless but
     # should still be removed/rotated once the account exists) --------------
