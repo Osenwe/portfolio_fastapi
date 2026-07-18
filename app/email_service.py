@@ -112,7 +112,7 @@ async def send_contact_autoresponder(to: str, name: str) -> bool:
         subject="Thanks for reaching out",
         body=(
             f"Hi {name},\n\n"
-            "Thanks for your message - I've received it and will get back to you soon.\n\n"
+            "I have received your message and will get back to you as soon as possible.\n\n"
             "Best,\nAndrew Benyeogor"
         ),
     )
